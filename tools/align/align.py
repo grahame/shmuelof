@@ -44,6 +44,7 @@ URLS = ROOT / "src" / "urls.json"
 TEXT_VERSION = ROOT / "src" / "textVersion.json"
 OUT_DIR = ROOT / "public" / "alignments"
 OVERRIDES = Path(__file__).parent / "overrides.json"
+CATALOG = ROOT / "src" / "hebrewBible.json"
 CACHE = Path(__file__).parent / ".cache"
 
 SAMPLE_RATE = 16000
@@ -293,6 +294,7 @@ def update(args):
         except Exception as e:
             print(f"{key}: FAILED: {e!r}", flush=True)
             failures.append(key)
+    write_catalog()
     if failures:
         print(f"\n{len(failures)} chapter(s) failed (re-run update to retry): {' '.join(failures)}")
         sys.exit(1)
@@ -356,6 +358,33 @@ def update_one(key, u, version, overrides, args):
     print(f"  {len(aligned)} verses, mean confidence {mean:.2f}, flagged: {flagged or 'none'}", flush=True)
 
 
+def write_catalog(args=None):
+    """
+    The verse numbering of the pinned text, in the order of the recordings,
+    as a verseref BookArray. The app parses references against it, so
+    "Mal 4" is rejected and "Joel 3" means the Hebrew Joel 3.
+    """
+    books = {}
+    for u in json.loads(URLS.read_text())["urls"]:
+        path = OUT_DIR / f"{slug(u['book'], u['chapter'])}.json"
+        if not path.exists():
+            continue
+        verses = json.loads(path.read_text())["verses"]
+        book = books.setdefault(u["book"], {"division": u["category"], "name": u["book"], "chapters": []})
+        book["chapters"].append(
+            {
+                "chapter": u["chapter"],
+                "verses": {
+                    "first": 1,
+                    "last": len(verses),
+                    "gaps": [v["v"] for v in verses if v.get("absent")],
+                },
+            }
+        )
+    CATALOG.write_text(json.dumps(list(books.values()), separators=(",", ":")) + "\n")
+    print(f"wrote {CATALOG.relative_to(ROOT)}: {len(books)} books")
+
+
 def report(args):
     for p in sorted(OUT_DIR.glob("*.json")):
         doc = json.loads(p.read_text())
@@ -380,6 +409,8 @@ def main():
     u.set_defaults(fn=update)
     r = sub.add_parser("report", help="print verse timings and QA flags")
     r.set_defaults(fn=report)
+    c = sub.add_parser("catalog", help="regenerate src/hebrewBible.json from the alignments")
+    c.set_defaults(fn=write_catalog)
     args = ap.parse_args()
     args.fn(args)
 
