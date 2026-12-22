@@ -1,4 +1,4 @@
-import React from "react";
+import { Segment, audioUrl } from "./Bible";
 
 // Produced by tools/align/align.py; see tools/align/README.md
 export type VerseTiming = {
@@ -21,56 +21,51 @@ export type Alignment = {
 /** Must match slug() in tools/align/align.py */
 export const alignmentSlug = (book: string, chapter: number) => `${book.toLowerCase().replace(/ /g, "_")}-${chapter}`;
 
-export const useAlignment = (book: string, chapter: number): Alignment | undefined => {
-    const [alignment, setAlignment] = React.useState<Alignment>();
-    React.useEffect(() => {
-        let cancelled = false;
-        setAlignment(undefined);
+const cache = new Map<string, Promise<Alignment | undefined>>();
+
+export const loadAlignment = (book: string, chapter: number): Promise<Alignment | undefined> => {
+    const key = alignmentSlug(book, chapter);
+    let p = cache.get(key);
+    if (!p) {
         const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
-        fetch(`${base}alignments/${alignmentSlug(book, chapter)}.json`)
+        p = fetch(`${base}alignments/${key}.json`)
             .then((r) => (r.ok ? r.json() : undefined))
-            .then((a) => {
-                if (!cancelled) setAlignment(a);
-            })
             .catch(() => undefined);
-        return () => {
-            cancelled = true;
-        };
-    }, [book, chapter]);
-    return alignment;
-};
-
-/** Verse (1-based) playing at time t, or undefined between/outside verses. */
-export const verseAt = (alignment: Alignment, t: number) => {
-    for (const v of alignment.verses) {
-        if (t >= v.start && t < v.end) return v.v;
+        cache.set(key, p);
     }
-    return undefined;
+    return p;
 };
 
-export type Passage = { from: number; to: number };
-
-export const parsePassage = (s: string | undefined): Passage | undefined => {
-    if (!s) return undefined;
-    const m = /^(\d+)(?:-(\d+))?$/.exec(s);
-    if (!m) return undefined;
-    const from = parseInt(m[1]);
-    const to = m[2] ? parseInt(m[2]) : from;
-    return { from: Math.min(from, to), to: Math.max(from, to) };
+/** One stretch of one chapter's recording. A passage plays as a list of these. */
+export type Clip = {
+    book: string;
+    chapter: number;
+    url: string;
+    start: number;
+    end: number;
+    verses: VerseTiming[];
 };
 
-export const passageToString = (p: Passage) => (p.from === p.to ? `${p.from}` : `${p.from}-${p.to}`);
+/** Clips for a passage, or undefined if any chapter lacks audio or an alignment. */
+export const loadClips = async (segments: Segment[]): Promise<Clip[] | undefined> => {
+    const clips: Clip[] = [];
+    for (const s of segments) {
+        const [alignment, url] = [await loadAlignment(s.book, s.chapter), audioUrl(s.book, s.chapter)];
+        if (!alignment || !url || alignment.verses.length < s.to) return undefined;
+        const verses = alignment.verses.slice(s.from - 1, s.to);
+        clips.push({
+            book: s.book,
+            chapter: s.chapter,
+            url,
+            start: verses[0].start,
+            end: verses[verses.length - 1].end,
+            verses,
+        });
+    }
+    return clips;
+};
 
-export const passageTimes = (alignment: Alignment, p: Passage) => ({
-    start: alignment.verses[p.from - 1].start,
-    end: alignment.verses[p.to - 1].end,
-});
-
-const encodeWav = (buffer: AudioBuffer, start: number, end: number): Blob => {
-    const rate = buffer.sampleRate;
-    const s0 = Math.max(0, Math.floor(start * rate));
-    const s1 = Math.min(buffer.length, Math.ceil(end * rate));
-    const data = buffer.getChannelData(0).subarray(s0, s1);
+const encodeWav = (data: Float32Array, rate: number): Blob => {
     const out = new DataView(new ArrayBuffer(44 + data.length * 2));
     const str = (o: number, s: string) => [...s].forEach((c, i) => out.setUint8(o + i, c.charCodeAt(0)));
     str(0, "RIFF");
@@ -93,17 +88,33 @@ const encodeWav = (buffer: AudioBuffer, start: number, end: number): Blob => {
     return new Blob([out], { type: "audio/wav" });
 };
 
-/** Decode the chapter recording and save the passage as a WAV file. */
-export const downloadClip = async (audioUrl: string, alignment: Alignment, p: Passage) => {
-    const { start, end } = passageTimes(alignment, p);
-    const bytes = await (await fetch(audioUrl)).arrayBuffer();
+/** Decode each chapter recording, cut out the clips, join them and save as one WAV file. */
+export const downloadClips = async (clips: Clip[], filename: string) => {
     const ctx = new AudioContext();
     try {
-        const buffer = await ctx.decodeAudioData(bytes);
-        const blob = encodeWav(buffer, start, end);
+        const decoded = new Map<string, AudioBuffer>();
+        const parts: Float32Array[] = [];
+        for (const clip of clips) {
+            let buffer = decoded.get(clip.url);
+            if (!buffer) {
+                const bytes = await (await fetch(clip.url)).arrayBuffer();
+                buffer = await ctx.decodeAudioData(bytes);
+                decoded.set(clip.url, buffer);
+            }
+            const rate = buffer.sampleRate;
+            const s0 = Math.max(0, Math.floor(clip.start * rate));
+            const s1 = Math.min(buffer.length, Math.ceil(clip.end * rate));
+            parts.push(buffer.getChannelData(0).slice(s0, s1));
+        }
+        const joined = new Float32Array(parts.reduce((n, p) => n + p.length, 0));
+        let offset = 0;
+        for (const p of parts) {
+            joined.set(p, offset);
+            offset += p.length;
+        }
         const a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
-        a.download = `${alignment.book} ${alignment.chapter}.${passageToString(p)} (Shmuelof).wav`;
+        a.href = URL.createObjectURL(encodeWav(joined, ctx.sampleRate));
+        a.download = filename;
         a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 10000);
     } finally {

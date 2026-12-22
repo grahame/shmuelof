@@ -3,6 +3,8 @@ import axios from "axios";
 import sanitize from "sanitize-html";
 import { Row, Col } from "reactstrap";
 import TextVersion from "./textVersion.json";
+import { Segment } from "./Bible";
+import { VerseId } from "./Player";
 
 // The Hebrew text version is pinned so that it matches the version used to
 // produce the audio alignments (see tools/align/README.md).
@@ -10,26 +12,53 @@ const hebrewVersionParam = encodeURIComponent(TextVersion.hebrew.replace(/ /g, "
 
 // this isn't complete, it's just a sketch of what we get back
 // full docs at https://github.com/Sefaria/Sefaria-Project/wiki/API-Documentation#text-api
-type SefariaResponse = {
-    book: string;
-    categories: Array<string>;
-    commentary: Array<string>;
+export type SefariaResponse = {
     he: Array<string>;
+    text: Array<string>;
+    heRef: string;
     heVersionSource: string;
     heVersionTitle: string;
-    next: string;
-    order: Array<number>;
-    prev: string;
-    ref: string;
-    sectionNames: Array<string>;
-    sections: Array<number>;
-    text: Array<string>;
-    titleVariants: Array<string>;
-    toSections: Array<number>;
-    type: string;
     versionSource: string;
     versionTitle: string;
-    versions: Array<string> | undefined;
+};
+
+const cache = new Map<string, Promise<SefariaResponse>>();
+
+/** One whole chapter; passages are cut from these so each chapter is fetched once. */
+export const fetchChapter = (book: string, chapter: number): Promise<SefariaResponse> => {
+    const ref = `${book} ${chapter}`;
+    let p = cache.get(ref);
+    if (!p) {
+        p = axios
+            .get<SefariaResponse>(
+                "https://www.sefaria.org/api/texts/" +
+                    encodeURIComponent(ref) +
+                    "?context=0&commentary=0&vhe=" +
+                    hebrewVersionParam,
+                { timeout: 10000 },
+            )
+            .then((r) => r.data);
+        p.catch(() => cache.delete(ref));
+        cache.set(ref, p);
+    }
+    return p;
+};
+
+// Sefaria gives some version titles in capitals ("THE JPS TANAKH: ...").
+// Title-case shouty words, keeping short acronyms like "JPS".
+export const softenCaps = (title: string) =>
+    title.replace(/\b[A-Z]{3,}\b/g, (w) => (w.length > 3 || w === "THE" ? w[0] + w.slice(1).toLowerCase() : w));
+
+const cleanup = (s: string, cn: string) => {
+    const inner = {
+        __html: sanitize(s, {
+            allowedTags: ["b", "em", "strong", "small"],
+            allowedAttributes: {},
+            // throw away sefaria footnotes
+            nonTextTags: ["sup", "i", "style", "script", "textarea", "option", "noscript"],
+        }),
+    };
+    return <div className={cn} dangerouslySetInnerHTML={inner}></div>;
 };
 
 type VerseProps = {
@@ -38,8 +67,7 @@ type VerseProps = {
     hebrew: string;
     english: string;
     current: boolean;
-    selected: boolean;
-    onNumberClick?: (verse: number, extend: boolean) => void;
+    onNumberClick?: (verse: number) => void;
 };
 
 const Verse: React.FunctionComponent<VerseProps> = ({
@@ -48,9 +76,8 @@ const Verse: React.FunctionComponent<VerseProps> = ({
     english,
     interlinear,
     current,
-    selected,
     onNumberClick,
-}: VerseProps) => {
+}) => {
     const rowRef = React.useRef<HTMLDivElement>(null);
     React.useEffect(() => {
         if (current && rowRef.current) {
@@ -58,135 +85,137 @@ const Verse: React.FunctionComponent<VerseProps> = ({
         }
     }, [current]);
 
-    const cleanup = (s: string, cn: string) => {
-        const inner = {
-            __html: sanitize(s, {
-                allowedTags: ["b", "em", "strong", "small"],
-                allowedAttributes: {},
-                // throw away sefaria footnotes
-                nonTextTags: ["sup", "i", "style", "script", "textarea", "option", "noscript"],
-            }),
-        };
-        return <div className={cn} dangerouslySetInnerHTML={inner}></div>;
-    };
+    return (
+        <div ref={rowRef} className={current ? "verse-row current" : "verse-row"}>
+            <Row>
+                <Col xs={{ size: 10, offset: 1 }}>
+                    {cleanup(hebrew, "biblical-hebrew text-end")}
+                    {interlinear ? cleanup(english, "english interlinear text-left") : null}
+                </Col>
+                <Col xs={{ size: 1 }}>
+                    {onNumberClick ? (
+                        <button
+                            type="button"
+                            className="verse-number"
+                            title="Play from this verse"
+                            onClick={() => onNumberClick(number)}
+                        >
+                            {number}
+                        </button>
+                    ) : (
+                        number
+                    )}
+                </Col>
+            </Row>
+        </div>
+    );
+};
 
-    const englishElem = interlinear ? cleanup(english, "english interlinear text-left") : <></>;
-    const hebrewElem = cleanup(hebrew, "biblical-hebrew text-end");
+type ChapterTextProps = {
+    segment: Segment;
+    showHeading: boolean;
+    interlinear: boolean;
+    current: VerseId | undefined;
+    absent: ReadonlyArray<number>;
+    onVerseClick?: (book: string, chapter: number, verse: number) => void;
+    onLoaded?: (response: SefariaResponse) => void;
+};
+
+export const ChapterText: React.FC<ChapterTextProps> = ({
+    segment,
+    showHeading,
+    interlinear,
+    current,
+    absent,
+    onVerseClick,
+    onLoaded,
+}) => {
+    const { book, chapter, from, to } = segment;
+    const [response, setResponse] = React.useState<SefariaResponse>();
+    const [error, setError] = React.useState<string>();
+
+    React.useEffect(() => {
+        let cancelled = false;
+        setResponse(undefined);
+        setError(undefined);
+        fetchChapter(book, chapter)
+            .then((r) => {
+                if (cancelled) return;
+                setResponse(r);
+                onLoaded?.(r);
+            })
+            .catch(() => !cancelled && setError(`Unable to retrieve ${book} ${chapter} from Sefaria.`));
+        return () => {
+            cancelled = true;
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [book, chapter]);
+
+    const heading = showHeading ? (
+        <h2 className="chapter-heading">
+            {book} {chapter}
+            {from > 1 || (response && to < response.he.length) ? (
+                <small>
+                    :{from}
+                    {to > from ? `–${to}` : ""}
+                </small>
+            ) : null}
+        </h2>
+    ) : null;
+
+    if (error) {
+        return (
+            <>
+                {heading}
+                <p>{error}</p>
+            </>
+        );
+    }
+    if (!response) {
+        return (
+            <>
+                {heading}
+                <p className="text-muted">Retrieving {`${book} ${chapter}`}…</p>
+            </>
+        );
+    }
+
+    const verses = [];
+    for (let v = from; v <= Math.min(to, response.he.length); v++) {
+        verses.push(
+            <Verse
+                key={v}
+                number={v}
+                interlinear={interlinear}
+                hebrew={response.he[v - 1]}
+                english={response.text[v - 1] ?? ""}
+                current={current?.book === book && current.chapter === chapter && current.v === v}
+                onNumberClick={onVerseClick && !absent.includes(v) ? (n) => onVerseClick(book, chapter, n) : undefined}
+            />,
+        );
+    }
     return (
         <>
-            <div
-                ref={rowRef}
-                className={["verse-row", current && "current", selected && "selected"].filter(Boolean).join(" ")}
-            >
-                <Row>
-                    <Col xs={{ size: 10, offset: 1 }}>
-                        {hebrewElem}
-                        {englishElem}
-                    </Col>
-                    <Col xs={{ size: 1 }}>
-                        {onNumberClick ? (
-                            <button
-                                type="button"
-                                className="verse-number"
-                                title="Play from this verse (shift-click to select a passage)"
-                                onClick={(e) => onNumberClick(number, e.shiftKey)}
-                            >
-                                {number}
-                            </button>
-                        ) : (
-                            number
-                        )}
-                    </Col>
-                </Row>
-            </div>
+            {heading}
+            {verses}
         </>
     );
 };
 
-type SefariaProps = {
-    verse: string;
-    displayInterlinear: boolean;
-    currentVerse?: number;
-    selection?: { from: number; to: number };
-    onVerseCount?: (count: number | undefined) => void;
-    onVerseClick?: (verse: number, extend: boolean) => void;
-};
-
-// Sefaria gives some version titles in capitals ("THE JPS TANAKH: ...").
-// Title-case shouty words, keeping short acronyms like "JPS".
-const softenCaps = (title: string) =>
-    title.replace(/\b[A-Z]{3,}\b/g, (w) => (w.length > 3 || w === "THE" ? w[0] + w.slice(1).toLowerCase() : w));
-
-const Sefaria: React.FunctionComponent<SefariaProps> = ({
-    verse,
-    displayInterlinear,
-    currentVerse,
-    selection,
-    onVerseCount,
-    onVerseClick,
-}: SefariaProps) => {
-    const [sefariaResponse, setSefariaResponse] = React.useState<SefariaResponse>();
-    const [sefariaError, setSefariaError]: [string | undefined, any] = React.useState();
-
-    React.useEffect(() => {
-        setSefariaResponse(undefined);
-        onVerseCount?.(undefined);
-        axios
-            .get("https://www.sefaria.org/api/texts/" + encodeURIComponent(verse) + "?vhe=" + hebrewVersionParam, {
-                headers: {
-                    "Content-Type": "application/json",
-                },
-                timeout: 5000,
-            })
-            .then((response) => {
-                setSefariaError();
-                setSefariaResponse(response.data);
-                onVerseCount?.(response.data.he.length);
-            })
-            .catch((ex) => {
-                setSefariaError(`Unable to retrieve scripture from Sefaria.`);
-            });
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [verse]);
-
-    if (sefariaError) {
-        return <div>{sefariaError}</div>;
-    }
-
-    if (!sefariaResponse) {
-        return <div>Retrieving scripture...</div>;
-    }
-
-    const verses = sefariaResponse.he.map((hebrew, idx) => (
-        <Verse
-            key={idx}
-            interlinear={displayInterlinear}
-            number={idx + 1}
-            hebrew={hebrew}
-            english={sefariaResponse.text[idx]}
-            current={currentVerse === idx + 1}
-            selected={selection !== undefined && idx + 1 >= selection.from && idx + 1 <= selection.to}
-            onNumberClick={onVerseClick}
-        />
-    ));
-
-    return (
+export const TextCredits: React.FC<{ response: SefariaResponse | undefined }> = ({ response }) =>
+    response ? (
         <>
-            {verses}
             <p>
                 Hebrew:{" "}
-                <a target="_other" href={sefariaResponse.heVersionSource}>
-                    {sefariaResponse.heVersionTitle}
+                <a target="_other" href={response.heVersionSource}>
+                    {response.heVersionTitle}
                 </a>
             </p>
             <p>
                 English translation:{" "}
-                <a target="_other" href={sefariaResponse.versionSource}>
-                    {softenCaps(sefariaResponse.versionTitle)}
+                <a target="_other" href={response.versionSource}>
+                    {softenCaps(response.versionTitle)}
                 </a>
             </p>
         </>
-    );
-};
-
-export { Sefaria };
+    ) : null;

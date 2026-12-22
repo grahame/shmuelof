@@ -71,6 +71,16 @@ A chapter is also re-aligned when its audio file changes, its entry in
    between the last word of one verse and the first word of the next. Cuts
    therefore fall in the reader's pause, and small timing errors are inaudible.
 
+## Verse catalogue
+
+`update` also rewrites `src/hebrewBible.json` (or run
+`uv run tools/align/align.py catalog`). This lists the books in the
+recordings' order, with the verse count of every chapter in the pinned text,
+in the shape the [verseref](https://www.npmjs.com/package/verseref) parser
+expects. The app parses the references typed into the top bar against it, so
+they follow Hebrew versification (Malachi has 3 chapters, psalm titles are
+verse 1). Verses absent from the text are listed as `gaps`.
+
 ## Output format
 
 ```json
