@@ -31,6 +31,9 @@ uv run tools/align/align.py report
 
 Each run takes about 10 seconds of CPU time per minute of audio.
 
+Package versions are locked in `align.py.lock`, which `uv run` uses automatically.
+To update them, run `uv lock --script tools/align/align.py --upgrade`.
+
 ## Updating to a newer Sefaria text
 
 The Hebrew text version is pinned in `src/textVersion.json`. The app requests
